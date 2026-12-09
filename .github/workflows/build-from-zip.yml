@@ -1,0 +1,98 @@
+name: Build Vikalpa OS APK from ZIP
+
+on:
+  workflow_dispatch:
+    inputs:
+      zip_filename:
+        description: 'Path to the uploaded Vikalpa OS source ZIP in the repo root'
+        required: true
+        default: 'vikalpa-os-source.zip'
+  push:
+    paths:
+      - 'vikalpa-os-source.zip'
+      - '.github/workflows/build-from-zip.yml'
+
+jobs:
+  build-android-apk:
+    name: Unzip & Build Vikalpa OS Debug APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify ZIP archive exists
+        run: |
+          ZIP_FILE="${{ github.event.inputs.zip_filename || 'vikalpa-os-source.zip' }}"
+          echo "ZIP_FILE=$ZIP_FILE" >> "$GITHUB_ENV"
+          if [ ! -f "$ZIP_FILE" ]; then
+            echo "::error::Source archive '$ZIP_FILE' not found in repository root."
+            ls -la
+            exit 1
+          fi
+
+      - name: Unzip source project into clean build folder
+        run: |
+          rm -rf extracted_app
+          mkdir -p extracted_app
+          unzip -o "$ZIP_FILE" -d extracted_app
+          if [ -f "extracted_app/settings.gradle.kts" ]; then
+            PROJECT_DIR="extracted_app"
+          else
+            SUBDIR=$(find extracted_app -maxdepth 2 -name "settings.gradle.kts" -exec dirname {} \; | head -n 1)
+            if [ -z "$SUBDIR" ]; then
+              echo "::error::Could not locate settings.gradle.kts inside $ZIP_FILE"
+              find extracted_app -maxdepth 3
+              exit 1
+            fi
+            PROJECT_DIR="$SUBDIR"
+          fi
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Detected Android project root: $PROJECT_DIR"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Ensure Android SDK 36 platform & build-tools
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-36" \
+            "build-tools;36.0.0" || true
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Build Debug APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          if [ -f "./gradlew" ] && [ -f "gradle/wrapper/gradle-wrapper.jar" ]; then
+            chmod +x gradlew
+            ./gradlew assembleDebug --no-daemon --stacktrace
+          else
+            echo "Wrapper JAR not bundled; invoking managed Gradle 8.11.1..."
+            chmod +x gradlew || true
+            gradle assembleDebug --no-daemon --stacktrace
+          fi
+
+      - name: Locate generated APK
+        id: find_apk
+        run: |
+          APK_PATH=$(find "${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug" -name "*.apk" | head -n 1)
+          if [ -z "$APK_PATH" ]; then
+            echo "::error::APK file was not generated."
+            exit 1
+          fi
+          echo "apk_path=$APK_PATH" >> "$GITHUB_OUTPUT"
+          ls -lh "$APK_PATH"
+
+      - name: Upload Vikalpa OS APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Vikalpa-OS-Debug-APK
+          path: ${{ steps.find_apk.outputs.apk_path }}
+          retention-days: 30
